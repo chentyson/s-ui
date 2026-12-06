@@ -561,7 +561,62 @@ func UpdateZhdataCore() (*ZhdataCoreUpdateResult, error) {
 	return updateZhdataCore(inbounds)
 }
 
+// InstallZhdataCore downloads, verifies and installs the newest core but does
+// NOT restart the managed units: the handler answers the browser first and
+// calls FinishZhdataCoreUpdate afterwards. An operator reaching the panel
+// THROUGH a zhdata tunnel (the usual case) would otherwise lose the response
+// of the very request that restarted their tunnel, and see a scary failure
+// where the update actually succeeded. The result's Restarted lists the units
+// about to be moved, not ones already moved.
+func InstallZhdataCore() (*ZhdataCoreUpdateResult, error) {
+	inbounds, err := zhdataInboundsOf(database.GetDB())
+	if err != nil {
+		logger.Warning("zhdata core: 读取 zhdata 入站失败: ", err)
+		inbounds = nil
+	}
+	return installZhdataCore(inbounds)
+}
+
+// FinishZhdataCoreUpdate is the second half of InstallZhdataCore: it rewrites
+// the managed units onto the new binary and restarts them.
+func FinishZhdataCoreUpdate() {
+	inbounds, err := zhdataInboundsOf(database.GetDB())
+	if err != nil {
+		logger.Warning("zhdata core: 更新后读取 zhdata 入站失败: ", err)
+		inbounds = nil
+	}
+	restarted, warnings := syncAfterCoreInstall(inbounds)
+	for tag, warning := range warnings {
+		if warning != "" {
+			logger.Warning("zhdata core: 入站 ", tag, ": ", warning)
+		}
+	}
+	if len(restarted) > 0 {
+		logger.Info("zhdata core: 已把核心更新送进进程: ", strings.Join(restarted, ", "))
+	}
+}
+
 func updateZhdataCore(inbounds []*model.Inbound) (*ZhdataCoreUpdateResult, error) {
+	result, err := installZhdataCore(inbounds)
+	if err != nil {
+		return nil, err
+	}
+	restarted, warnings := syncAfterCoreInstall(inbounds)
+	for tag, warning := range warnings {
+		if warning != "" {
+			logger.Warning("zhdata core: 入站 ", tag, ": ", warning)
+		}
+	}
+	result.Restarted = restarted
+	if result.Restarted == nil {
+		result.Restarted = []string{}
+	}
+	return result, nil
+}
+
+// installZhdataCore downloads, verifies and installs the newest release, and
+// lists in Restarted the units the follow-up sync will move onto it.
+func installZhdataCore(inbounds []*model.Inbound) (*ZhdataCoreUpdateResult, error) {
 	if env := strings.TrimSpace(os.Getenv(zhdataCoreEnvVar)); env != "" {
 		return nil, fmt.Errorf("%s=%s 指向面板外的核心，面板不更新它：取消该环境变量后重试（面板会装到 %s）",
 			zhdataCoreEnvVar, env, zhdataManagedBinaryPath())
@@ -596,15 +651,12 @@ func updateZhdataCore(inbounds []*model.Inbound) (*ZhdataCoreUpdateResult, error
 	logger.Info("zhdata core: 已安装 ", target, "（", location.Path, " -> ", release.Version, "）")
 	invalidateZhdataVersionCache()
 
-	// The launch line may have moved (a legacy /opt/zhdata install becomes the
-	// managed path), and either way the running process is the old binary, so
-	// the units are re-rendered and restarted even when the arguments did not
-	// change. forceRestart is what ZY10's "ExecStart 没变就不动进程" rule lacks.
-	restarted, warnings := syncAfterCoreInstall(inbounds)
-	for tag, warning := range warnings {
-		if warning != "" {
-			logger.Warning("zhdata core: 入站 ", tag, ": ", warning)
-		}
+	// The units the follow-up sync (syncAfterCoreInstall / FinishZhdataCoreUpdate)
+	// will move onto the new binary, listed here so the API can tell the UI
+	// which processes are about to blink even before they do.
+	var planned []string
+	for _, unit := range zhdataManagedUnits(inbounds) {
+		planned = append(planned, unit.unitName)
 	}
 
 	result := &ZhdataCoreUpdateResult{
@@ -612,7 +664,7 @@ func updateZhdataCore(inbounds []*model.Inbound) (*ZhdataCoreUpdateResult, error
 		To:        release.Version,
 		Path:      target,
 		External:  false,
-		Restarted: restarted,
+		Restarted: planned,
 	}
 	if result.Restarted == nil {
 		result.Restarted = []string{}

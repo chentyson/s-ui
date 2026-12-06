@@ -270,15 +270,29 @@ func (a *ApiService) GetZhdataCore(c *gin.Context) {
 }
 
 // UpdateZhdataCore downloads the newest release, verifies and installs it, then
-// restarts the managed units onto it. Synchronous on purpose: one spinner in the
-// UI, and the zip is a few megabytes.
+// restarts the managed units onto it. The response goes out BEFORE the units
+// restart: an operator browsing the panel through a zhdata tunnel would
+// otherwise lose the response of the very request that restarted their own
+// tunnel (a scary 503 from the proxy for an update that succeeded).
 func (a *ApiService) UpdateZhdataCore(c *gin.Context) {
-	result, err := service.UpdateZhdataCore()
+	result, err := service.InstallZhdataCore()
 	if err != nil {
 		jsonMsg(c, "更新 zhdata 核心失败", err)
 		return
 	}
 	jsonObj(c, result, nil)
+	c.Writer.Flush()
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				logger.Error("zhdata core restart: ", r)
+			}
+		}()
+		// A beat so the browser (and anything still riding the tunnel) gets the
+		// response and can re-request after the blink.
+		time.Sleep(1500 * time.Millisecond)
+		service.FinishZhdataCoreUpdate()
+	}()
 }
 
 func (a *ApiService) GetSessions(c *gin.Context) {
