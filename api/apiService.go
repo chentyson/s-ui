@@ -324,6 +324,18 @@ func (a *ApiService) CheckChanges(c *gin.Context) {
 	actor := c.Query("a")
 	chngKey := c.Query("k")
 	count := c.Query("c")
+	// n/i narrow the query to one user's operation log (the s-ui-client log
+	// page sends both). The panel's own changelog view sends neither, so its
+	// polling is untouched.
+	client := c.Query("n")
+	var clientId int64
+	if raw := c.Query("i"); raw != "" {
+		clientId, _ = strconv.ParseInt(raw, 10, 64)
+	}
+	if client != "" || clientId > 0 {
+		jsonObj(c, a.ConfigService.GetClientChanges(client, clientId, count), nil)
+		return
+	}
 	changes := a.ConfigService.GetChanges(actor, chngKey, count)
 	jsonObj(c, changes, nil)
 }

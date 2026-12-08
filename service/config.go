@@ -620,3 +620,48 @@ func (s *ConfigService) GetChanges(actor string, chngKey string, count string) [
 	}
 	return chngs
 }
+
+// GetClientChanges returns one user's operation log, newest first: the
+// changes rows whose object belongs to that client. Key "clients" carries
+// four obj shapes -- panel saves and edits store the whole client object
+// (obj.name), delete stores the bare id, the jobs store the bare encoded
+// name (service/client.go), and the global traffic reset stores "all" -- so
+// name and id are both matched, plus the global rows.
+//
+// json_valid guards json_extract: one malformed obj would otherwise fail the
+// whole query, and CASE keeps that guard even if the planner reorders the
+// conjunction. The scalar shapes are read back with json_extract(obj, '$'),
+// which decodes them to their value; the id is bound as an integer because
+// SQLite never equates a TEXT expression with an INTEGER one.
+func (s *ConfigService) GetClientChanges(name string, id int64, count string) []model.Changes {
+	c, _ := strconv.Atoi(count)
+	if c <= 0 {
+		c = 200
+	}
+	db := database.GetDB()
+	// One OR group: the shapes are alternatives. And-ing separate groups made
+	// every row have to satisfy all of them at once, which matched nothing.
+	cond := "(CASE WHEN json_valid(obj) THEN json_extract(obj, '$.name') END) = ?" +
+		" OR (CASE WHEN json_valid(obj) THEN json_extract(obj, '$') END) = ?"
+	vals := []interface{}{name, name}
+	if id > 0 {
+		cond += " OR (CASE WHEN json_valid(obj) THEN json_extract(obj, '$.id') END) = ?" +
+			" OR (CASE WHEN json_valid(obj) THEN json_extract(obj, '$') END) = ?"
+		vals = append(vals, id, id)
+	}
+	// The obj column holds json.RawMessage, which binds as BLOB: a bare
+	// `obj = ?` compares BLOB against the TEXT parameter and SQLite orders
+	// storage classes before values, so it never matches. Cast first.
+	cond += " OR CAST(obj AS TEXT) = ?"
+	vals = append(vals, `"all"`)
+
+	tx := db.Model(model.Changes{}).
+		Where("`id` > 0 AND `key` = ?", "clients").
+		Where(cond, vals...)
+	var chngs []model.Changes
+	err := tx.Order("`id` desc").Limit(c).Scan(&chngs).Error
+	if err != nil {
+		logger.Warning(err)
+	}
+	return chngs
+}
